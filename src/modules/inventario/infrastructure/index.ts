@@ -1,0 +1,1 @@
+// Inventario module - Infrastructure layer

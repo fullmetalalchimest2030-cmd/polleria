@@ -1,0 +1,771 @@
+================================================================
+  SISTEMA DE GESTIÓN - POLLERÍA
+  Documento de Requerimientos Funcionales con Contexto Técnico
+  Versión 2.0 — Mayo 2026
+================================================================
+
+Este documento consolida los requerimientos funcionales del
+sistema, las reglas de negocio que los rigen, las decisiones
+de diseño tomadas en la base de datos y los contratos de
+endpoints definidos. Es la fuente de verdad para cualquier
+persona que trabaje en el proyecto: backend, frontend o QA.
+
+No contradice ningún artefacto técnico ya producido. Donde
+el RF original era ambiguo, este documento aclara la decisión
+adoptada y el motivo.
+
+----------------------------------------------------------------
+  ÍNDICE
+----------------------------------------------------------------
+
+  1. Visión general del sistema
+  2. Usuarios y roles
+  3. Módulos funcionales
+     3.1  Ventas (POS)
+     3.2  Inventario
+     3.3  Caja
+     3.4  Métodos de pago
+     3.5  Gastos y egresos
+     3.6  Reportes y dashboard
+  4. Reglas de negocio
+  5. Flujos críticos (transaccionales)
+  6. Decisiones de diseño
+  7. Responsabilidades backend vs base de datos
+  8. Glosario
+
+
+================================================================
+  1. VISIÓN GENERAL DEL SISTEMA
+================================================================
+
+El sistema gestiona la operación diaria de una pollería pequeña.
+Cubre cuatro procesos centrales:
+
+  a) Punto de venta (registro de pedidos y cobro).
+  b) Control de inventario de insumos (pollos, papas, cremas,
+     gaseosas, aceite y otros).
+  c) Caja diaria (apertura, movimientos y cierre con cuadre).
+  d) Reportes operativos para que el dueño entienda qué vendió,
+     cuánto ganó y qué le está costando el negocio.
+
+El sistema es de uso interno. Los usuarios son el dueño del
+negocio (admin) y los empleados de mostrador (cajero). No hay
+módulo de clientes, ni fidelización, ni e-commerce.
+
+Escala esperada: una sola caja abierta a la vez, operación
+presencial y pedidos por WhatsApp, volumen de ventas diario
+de decenas de tickets, no centenas.
+
+
+================================================================
+  2. USUARIOS Y ROLES
+================================================================
+
+Existen dos roles. Toda operación requiere autenticación.
+
+  ADMIN
+  -----
+  Acceso completo al sistema. Es el único que puede:
+    - Anular ventas ya registradas.
+    - Registrar mermas de inventario.
+    - Ver el historial completo de sesiones de caja.
+    - Crear y editar productos del inventario.
+    - Consultar reportes de mermas.
+
+  CAJERO
+  ------
+  Acceso operativo. Puede:
+    - Registrar ventas.
+    - Abrir y cerrar la caja.
+    - Consultar el saldo de caja actual.
+    - Registrar compras de insumos y gastos operativos.
+    - Convertir pollos enteros a presas.
+    - Consultar el inventario y el kardex.
+    - Ver reportes del día y el dashboard.
+
+El rol viaja en el token de autenticación. El backend valida
+el rol antes de ejecutar cualquier operación restringida. La
+base de datos no valida roles; esa lógica es exclusiva del
+backend (ver sección 7, BACKEND-01).
+
+
+================================================================
+  3. MÓDULOS FUNCIONALES
+================================================================
+
+------------------------------------------------------------
+  3.1  VENTAS (POS)
+------------------------------------------------------------
+
+PROPÓSITO
+  Registrar cada venta realizada en el mostrador o por
+  WhatsApp, descontando automáticamente los insumos del
+  inventario y dejando trazabilidad completa.
+
+FLUJO NORMAL
+  1. El cajero verifica que la caja esté abierta antes de
+     operar. Si no hay caja abierta el sistema bloquea el
+     POS (endpoint GET /api/caja/estado).
+  2. El sistema muestra el menú de platos activos con precio
+     de venta y margen calculado (endpoint GET /api/platos).
+  3. El cajero agrega platos al pedido. Por cada plato
+     agregado el sistema verifica en tiempo real que el
+     stock de todos los insumos de ese plato sea suficiente
+     para la cantidad solicitada.
+  4. El cajero selecciona el método de pago y el canal
+     (mostrador o WhatsApp) y confirma la venta.
+  5. El sistema registra la venta, descuenta los insumos del
+     inventario y escribe el movimiento en el kardex, todo
+     en una sola transacción atómica.
+  6. El sistema devuelve los datos del ticket. El backend
+     genera el PDF o imagen para imprimir o enviar por
+     WhatsApp.
+
+ENDPOINT PRINCIPAL
+  POST /api/ventas
+  Body:  metodo_pago, canal, items (lista de plato_id + cantidad)
+  Respuesta: venta_id, venta_total, coste_total, ganancia,
+             metodo_pago, fecha_hora
+
+ANULACIÓN DE VENTAS
+  Solo el admin puede anular una venta activa. Al anular:
+    - La venta queda marcada como 'anulada' con fecha y
+      usuario que la anuló.
+    - Los insumos descontados se revierten al inventario.
+    - Se escribe una entrada en el kardex con nota de reversa.
+  Todo ocurre en una sola transacción. No se puede anular
+  una venta que ya está anulada.
+
+  ENDPOINT: POST /api/ventas/:id/anular
+  Requiere: rol='admin'
+  Errores posibles: 403 (no admin), 404 (no existe),
+                    409 (ya anulada)
+
+TICKET
+  El endpoint GET /api/ventas/:id/ticket devuelve los datos
+  estructurados de la venta (platos, cantidades, precios,
+  total, método de pago, canal). El backend construye el
+  documento a partir de esos datos; la DB solo entrega el
+  JSON, no formatea ni genera archivos.
+
+HISTORIAL
+  GET /api/ventas acepta filtros por fecha y por estado
+  (activa, anulada, o todas). Por defecto muestra las ventas
+  de hoy en orden cronológico descendente.
+
+DATOS QUE CALCULA EL BACKEND (no la DB)
+  - Subtotal por línea (precio_unitario × cantidad).
+  - Suma de venta_total y coste_total del pedido completo
+    antes de insertarlo.
+  - Verificación de que el stock alcanza para la suma total
+    de insumos de todos los platos del pedido, no solo del
+    último plato agregado.
+
+TABLAS INVOLUCRADAS
+  ventas, detalle_venta, platos, recetas, productos, kardex,
+  sesiones_caja
+
+
+------------------------------------------------------------
+  3.2  INVENTARIO
+------------------------------------------------------------
+
+PROPÓSITO
+  Mantener el stock de todos los insumos actualizado,
+  trazable y con alertas automáticas cuando baja del mínimo
+  o cuando las gaseosas están próximas a vencer.
+
+PRODUCTOS Y CATEGORÍAS
+  El inventario maneja las siguientes categorías:
+    pollo_entero, presa, papa, verdura, crema, gaseosa,
+    aceite, otro.
+  Cada producto tiene unidad (und, kg, lt, por), stock actual,
+  stock mínimo y costo unitario.
+
+CONVERSIÓN POLLO → PRESAS
+  Los pollos se compran enteros y se procesan en el local
+  antes de vender. Cada pollo entero produce exactamente
+  8 presas. La conversión:
+    - Descuenta la cantidad de pollos indicada.
+    - Suma la cantidad de presas equivalente (× 8).
+    - Escribe dos movimientos de kardex: salida de pollos
+      y entrada de presas con referencia tipo 'produccion'.
+  El backend valida que haya stock suficiente de pollos
+  antes de ejecutar. Todo ocurre en una transacción.
+
+  ENDPOINT: POST /api/inventario/conversion
+  Body:  cantidad_pollos
+  Respuesta: pollos_descontados, presas_generadas,
+             stock_pollos_restante, stock_presas_actual
+  Errores: 409 (stock insuficiente), 422 (cantidad <= 0)
+
+RECETAS
+  Cada plato del menú tiene una receta que define cuántas
+  unidades de cada insumo consume. Ejemplos:
+    Pollo 1/8: 1 presa, 1 porción papa, 1 porción ensalada,
+               1 porción crema.
+    Pollo 1/4: 2 presas, 1 porción papa, 1 porción ensalada,
+               1 porción crema.
+    Pollo 1/2: 4 presas, ídem.
+    Pollo entero: 8 presas, ídem.
+    Gaseosa 500ml: 1 unidad de gaseosa.
+  Las recetas son la base para el descuento automático de
+  stock al confirmar una venta.
+
+COMPRA DE INSUMOS
+  Registrar una compra actualiza el stock, escribe entrada
+  en el kardex y registra el egreso en la caja, todo en
+  una sola transacción. Si el producto es gaseosa, se crea
+  además un lote con fecha de vencimiento (requerido).
+
+  ENDPOINT: POST /api/inventario/compras
+  Body:  producto_id, cantidad, monto_total, metodo_pago,
+         concepto, fecha_vencimiento (requerido para gaseosas)
+  Respuesta: stock_nuevo, egreso_id, lote_id (si aplica)
+  Errores: 409 (caja no abierta),
+           422 (falta fecha_vencimiento en gaseosas)
+
+MERMAS
+  Solo el admin puede registrar mermas. Una merma:
+    - Descuenta el stock del producto afectado.
+    - Calcula el costo de la pérdida (cantidad × costo_unitario),
+      cálculo que hace la DB en el momento del insert.
+    - Escribe movimiento en el kardex con tipo 'merma'.
+  Motivos válidos: vencimiento, deterioro, error.
+
+  ENDPOINT: POST /api/inventario/mermas
+  Requiere: rol='admin'
+  Body:  producto_id, cantidad, motivo
+  Respuesta: merma_id, costo_perdida, stock_nuevo
+  Errores: 403 (no admin), 409 (cantidad > stock_actual)
+
+KARDEX
+  Cada movimiento de inventario (venta, compra, merma,
+  producción, reversa por anulación) genera un registro en
+  el kardex con: producto, tipo, cantidad (negativa en
+  salidas), saldo resultante, tipo de referencia e ID
+  de la operación que lo originó.
+  El kardex es solo de lectura para el usuario; no se edita.
+
+  ENDPOINT: GET /api/productos/:id/kardex
+  Parámetros: desde, hasta (fechas, default últimos 7 días)
+  Respuesta: lista de movimientos en orden cronológico
+
+ALERTAS DE INVENTARIO
+  El sistema expone un endpoint unificado de alertas que
+  devuelve en una sola llamada:
+    - Productos cuyo stock_actual <= stock_minimo.
+    - Lotes de gaseosa que vencen en los próximos 7 días
+      (configurable en el backend).
+  El frontend decide cómo mostrar estas alertas (badge,
+  notificación, color de fila).
+
+  ENDPOINT: GET /api/inventario/alertas
+  Respuesta: { stock_bajo: [...], proximos_a_vencer: [...] }
+
+SEMÁFORO DE STOCK
+  El endpoint GET /api/productos devuelve para cada producto
+  un campo estado_stock con tres valores posibles:
+    'critico' → stock_actual <= 0
+    'bajo'    → stock_actual <= stock_minimo (pero > 0)
+    'ok'      → stock normal
+  La lógica del semáforo la calcula la DB; el frontend solo
+  interpreta el string para colorear.
+
+TABLAS INVOLUCRADAS
+  productos, recetas, kardex, mermas, lotes_gaseosa,
+  salidas_caja (en compras)
+
+
+------------------------------------------------------------
+  3.3  CAJA
+------------------------------------------------------------
+
+PROPÓSITO
+  Controlar el dinero físico en caja a lo largo del día:
+  apertura con monto inicial, registro automático de entradas
+  y salidas, y cierre con cuadre contra el dinero contado.
+
+REGLA FUNDAMENTAL (RN-1 y RN-3)
+  Solo puede haber una sesión de caja abierta a la vez.
+  Solo las transacciones en efectivo afectan el saldo de
+  caja. Las ventas por Yape o transferencia no mueven el
+  físico de la caja, aunque sí se registran como ingresos
+  del negocio.
+
+APERTURA
+  El usuario ingresa el monto inicial (el vuelto del día
+  anterior u otro). El backend verifica que no exista otra
+  caja abierta antes de crear la sesión. Si ya existe una
+  abierta, devuelve error 409.
+
+  ENDPOINT: POST /api/caja/abrir
+  Body:  monto_inicial
+  Respuesta: sesion_caja_id, fecha_apertura, monto_inicial
+  Errores: 409 (ya abierta), 422 (monto_inicial < 0)
+
+SALDO EN TIEMPO REAL
+  El saldo actual se calcula como:
+    monto_inicial
+    + suma de ventas en efectivo (activas)
+    - suma de salidas de caja en efectivo (egresos y gastos)
+  Este valor lo calcula la DB en el momento de la consulta;
+  no se guarda en ningún campo hasta el cierre.
+
+  ENDPOINT: GET /api/caja/saldo
+  Sin parámetros (usa la sesión activa)
+  Respuesta: monto_inicial, ingresos_efectivo,
+             egresos_efectivo, saldo_actual
+  Errores: 409 (no hay caja abierta)
+
+CIERRE
+  El usuario cuenta el dinero físico y lo ingresa como
+  monto_real. El backend:
+    1. Consulta el saldo_sistema (usando la misma lógica
+       que GET /api/caja/saldo).
+    2. Calcula diferencia = saldo_sistema - monto_real.
+    3. Persiste el cierre con los tres valores.
+  Si la diferencia no es cero, el frontend muestra una
+  alerta. El sistema guarda la diferencia sin bloquear
+  el cierre; la decisión de investigar es del dueño.
+
+  ENDPOINT: POST /api/caja/cerrar
+  Body:  monto_real
+  Respuesta: sesion_caja_id, monto_cierre_sistema,
+             monto_cierre_real, diferencia, tiene_diferencia
+  Errores: 409 (no hay caja abierta)
+
+RESUMEN DE CIERRE
+  Disponible para cualquier sesión por su ID. Muestra el
+  desglose completo: ventas por método de pago, egresos en
+  efectivo, montos de cierre y diferencia.
+
+  ENDPOINT: GET /api/caja/resumen/:sesion_id
+  Errores: 404 (sesión no existe)
+
+HISTORIAL
+  Solo el admin puede ver el historial completo de sesiones.
+
+  ENDPOINT: GET /api/caja/historial
+  Requiere: rol='admin'
+
+TABLAS INVOLUCRADAS
+  sesiones_caja, ventas, salidas_caja
+
+
+------------------------------------------------------------
+  3.4  MÉTODOS DE PAGO
+------------------------------------------------------------
+
+PROPÓSITO
+  Soportar tres métodos de cobro y dejar registro de cuánto
+  ingresó por cada canal.
+
+MÉTODOS SOPORTADOS
+  efectivo       → entra a la caja física. Afecta saldo.
+  yape           → pago digital. No afecta caja física.
+  transferencia  → pago digital. No afecta caja física.
+
+REGISTRO
+  El método de pago no es una entidad separada. Se registra
+  como campo en cada venta. No hay endpoints propios para
+  RF-04.1, RF-04.2 ni RF-04.3 porque no son operaciones
+  independientes: el método viaja en el body de POST /api/ventas.
+
+RESUMEN
+  El endpoint GET /api/pagos/resumen devuelve cuántas ventas
+  se hicieron por cada método y cuánto sumaron, filtrable
+  por fecha. Sirve tanto para consulta mid-día como para
+  el cierre.
+
+  ENDPOINT: GET /api/pagos/resumen
+  Parámetros: fecha (default hoy)
+  Respuesta: lista de { metodo_pago, cantidad_ventas,
+             total_ingresado }
+
+TABLAS INVOLUCRADAS
+  ventas (columna metodo_pago)
+
+
+------------------------------------------------------------
+  3.5  GASTOS Y EGRESOS
+------------------------------------------------------------
+
+PROPÓSITO
+  Registrar todo el dinero que sale del negocio que no sea
+  una devolución, para calcular correctamente la ganancia
+  neta del día.
+
+DISTINCIÓN EGRESO vs GASTO
+  Esta distinción es clave para los reportes:
+
+  EGRESO: salida de caja que genera o puede generar algo
+  tangible. Ejemplo: compra de pollos, compra de papas.
+  Las compras de inventario generan egreso automáticamente
+  como parte del flujo de POST /api/inventario/compras.
+  Los egresos que no estén asociados a un producto del
+  inventario se registran en POST /api/egresos.
+
+  GASTO: salida operativa que no genera stock ni activo.
+  Ejemplo: pago de gas, servilletas, bolsas, propinas.
+  Se registra en POST /api/gastos.
+
+  Ambos reducen el saldo de caja si son en efectivo.
+  Solo los gastos (tipo='gasto') se deducen de la ganancia
+  bruta para calcular la ganancia neta. Los egresos de
+  compra no se deducen de la ganancia porque ya están
+  capturados en el costo de los insumos vendidos (que
+  viene de las recetas).
+
+ENDPOINTS
+  POST /api/egresos    → egreso sin producto asociado
+  POST /api/gastos     → gasto operativo
+  Body en ambos: concepto, monto, metodo_pago
+  Respuesta: id, tipo, concepto, monto, metodo_pago, fecha_hora
+  Errores: 409 (caja no abierta), 422 (monto <= 0)
+
+  GET /api/gastos/resumen
+  Parámetros: desde, hasta (fechas)
+  Respuesta: desglose por tipo y método de pago
+
+  GET /api/gastos/ganancia
+  Parámetros: fecha (default hoy)
+  Respuesta: ganancia_bruta, gastos_operativos, ganancia_neta
+  Cálculo: ganancia_neta = ganancia_bruta - SUM(gastos del día)
+
+TABLAS INVOLUCRADAS
+  salidas_caja (columna tipo discrimina egreso/gasto)
+
+
+------------------------------------------------------------
+  3.6  REPORTES Y DASHBOARD
+------------------------------------------------------------
+
+PROPÓSITO
+  Dar al dueño visibilidad del negocio sin abrumarlo. Los
+  reportes son de solo lectura. No hay ninguna operación
+  de escritura en este módulo.
+
+DASHBOARD (GET /api/dashboard)
+  Pantalla principal del sistema. Carga con una sola llamada
+  al backend, que ejecuta 5 queries en paralelo y ensambla
+  la respuesta. Contiene:
+
+    caja:        estado (abierta/cerrada), saldo actual,
+                 hora de apertura.
+    ventas_hoy:  total de ventas, ingresos brutos,
+                 ganancia bruta, desglose por método de pago.
+    gastos_hoy:  gastos operativos del día, ganancia neta.
+    top_platos:  los 3 platos más vendidos del día
+                 (nombre + cantidad).
+    alertas:     número de productos con stock bajo +
+                 número de lotes de gaseosa próximos a vencer.
+
+  El frontend no necesita hacer llamadas adicionales al
+  cargar el dashboard. Los conteos de alertas son solo
+  números; el detalle se obtiene en GET /api/inventario/alertas.
+
+REPORTE DEL DÍA (GET /api/reportes/dia)
+  Versión completa del bloque ventas_hoy del dashboard,
+  consultable por cualquier fecha. Incluye ventas anuladas
+  (contadas pero no sumadas en ingresos), costos totales y
+  ganancia bruta.
+
+PRODUCTOS MÁS VENDIDOS (GET /api/reportes/productos-vendidos)
+  Ranking de platos del día con cantidad vendida, ingreso
+  generado y costo total. Consultable por fecha.
+
+REPORTE DE MERMAS (GET /api/reportes/mermas)
+  Solo admin. Devuelve el detalle completo de mermas en un
+  rango de fechas y un resumen agrupado por producto con
+  la pérdida económica total. Parámetros: desde, hasta.
+
+TABLAS INVOLUCRADAS (lectura)
+  ventas, detalle_venta, platos, salidas_caja,
+  sesiones_caja, productos, mermas, lotes_gaseosa
+
+
+================================================================
+  4. REGLAS DE NEGOCIO
+================================================================
+
+RN-1  Una sola caja abierta a la vez.
+      El backend verifica antes de abrir una nueva sesión.
+      La DB no tiene constraint para permitir el historial.
+
+RN-2  No se puede vender si el stock de algún insumo es
+      insuficiente para cubrir el pedido completo.
+      La verificación se hace antes de confirmar la venta,
+      sumando los insumos de todos los platos del pedido.
+
+RN-3  Solo las transacciones en efectivo afectan el saldo
+      físico de caja. Yape y transferencia son ingresos del
+      negocio pero no mueven el cajón.
+
+RN-4  La conversión de pollo es fija: 1 pollo entero = 8 presas.
+      No se puede cambiar esta proporción sin modificar el
+      código del backend (es una constante de negocio, no
+      un parámetro de la DB).
+
+RN-5  Una venta anulada no se borra. Queda en estado 'anulada'
+      con el usuario y la fecha de anulación. El stock
+      asociado se revierte. La anulación es irreversible.
+
+RN-6  Los gastos operativos reducen la ganancia neta pero
+      no el stock. Los egresos de compra están capturados
+      en el costo unitario de los insumos; no se deben
+      deducir dos veces.
+
+RN-7  El costo de una merma se calcula en el momento del
+      registro como: cantidad × costo_unitario del producto.
+      Si el costo unitario cambia después, el costo de la
+      merma ya registrada no se recalcula.
+
+RN-8  Las gaseosas requieren registro de lote con fecha de
+      vencimiento obligatoria al ingresar al inventario.
+      La alerta se dispara con 7 días de anticipación
+      (configurable en el backend, no en la DB).
+
+
+================================================================
+  5. FLUJOS CRÍTICOS (TRANSACCIONALES)
+================================================================
+
+Estos flujos deben ejecutarse en una sola transacción de base
+de datos. Si cualquier paso falla, se hace ROLLBACK completo.
+El backend abre BEGIN, ejecuta los pasos en orden y hace
+COMMIT al final. Ver BACKEND-08 en la sección 7.
+
+CONFIRMAR VENTA
+  Paso 1: Verificar caja abierta.
+  Paso 2: Verificar stock suficiente para todo el pedido.
+  Paso 3: INSERT en ventas (cabecera).
+  Paso 4: INSERT en detalle_venta (una fila por plato).
+  Paso 5: UPDATE stock en productos (descuento por receta).
+  Paso 6: INSERT en kardex (una fila por insumo afectado).
+
+ANULAR VENTA
+  Paso 1: Verificar rol='admin'.
+  Paso 2: Verificar que venta existe y está en estado 'activa'.
+  Paso 3: UPDATE ventas → estado='anulada'.
+  Paso 4: UPDATE stock en productos (reversa).
+  Paso 5: INSERT en kardex (reversa con nota).
+
+REGISTRAR COMPRA DE INSUMO
+  Paso 1: Verificar caja abierta.
+  Paso 2: UPDATE stock_actual + cantidad en productos.
+  Paso 3: INSERT en kardex tipo='entrada'.
+  Paso 4: INSERT en salidas_caja tipo='egreso'.
+  Paso 5 (solo gaseosas): INSERT en lotes_gaseosa.
+
+REGISTRAR MERMA
+  Paso 1: Verificar rol='admin'.
+  Paso 2: Verificar que cantidad <= stock_actual.
+  Paso 3: INSERT en mermas (con costo calculado en DB).
+  Paso 4: UPDATE stock_actual - cantidad en productos.
+  Paso 5: INSERT en kardex tipo='merma'.
+
+CONVERTIR POLLOS A PRESAS
+  Paso 1: Verificar stock pollos >= cantidad solicitada.
+  Paso 2: UPDATE stock pollos_enteros - cantidad.
+  Paso 3: UPDATE stock presas + (cantidad × 8).
+  Paso 4: INSERT kardex salida pollos.
+  Paso 5: INSERT kardex entrada presas.
+
+
+================================================================
+  6. DECISIONES DE DISEÑO
+================================================================
+
+D-01  GANANCIA COMO COLUMNA GENERADA
+  La columna ganancia en la tabla ventas es una columna
+  calculada (GENERATED ALWAYS AS venta_total - coste_total).
+  No se puede escribir directamente. El backend envía
+  venta_total y coste_total; la DB calcula ganancia sola.
+
+D-02  SUBTOTAL EN DETALLE_VENTA ES COLUMNA GENERADA
+  El subtotal de cada línea es precio_unitario × cantidad,
+  calculado por la DB. El backend no lo envía.
+
+D-03  COSTO UNITARIO SE DESNORMALIZA EN DETALLE_VENTA
+  Al confirmar la venta se guarda el costo_unitario_plato
+  en detalle_venta (no solo el precio). Esto permite
+  calcular la ganancia correctamente aunque el costo del
+  insumo cambie después.
+
+D-04  EL SALDO DE CAJA NO SE PERSISTE DURANTE EL DÍA
+  El saldo_actual de caja se calcula dinámicamente en cada
+  consulta a partir de los movimientos. No existe un campo
+  saldo en sesiones_caja que se vaya actualizando. Solo al
+  cierre se persiste monto_cierre_sistema.
+
+D-05  KARDEX SIEMPRE SE ESCRIBE DESPUÉS DEL UPDATE DE STOCK
+  Para que saldo_resultante refleje el stock real, primero
+  se hace UPDATE en productos y luego se lee stock_actual
+  para escribirlo en kardex. El orden importa y está
+  documentado en los queries como Paso A (UPDATE) y
+  Paso B (INSERT kardex).
+
+D-06  UN SOLO ENDPOINT DE ALERTAS PARA INVENTARIO
+  Las alertas de stock bajo y vencimiento de gaseosas se
+  exponen juntas en GET /api/inventario/alertas para
+  reducir llamadas desde el frontend. El dashboard solo
+  muestra los conteos (números); el detalle viene de
+  este endpoint separado.
+
+D-07  PAGOS NO TIENEN MÓDULO DE ESCRITURA PROPIO
+  RF-04.1, RF-04.2 y RF-04.3 no generan endpoints propios
+  porque el método de pago es un campo de la venta. Crear
+  un endpoint separado para "registrar método de pago"
+  sería duplicar el registro. La separación existe solo
+  en el dominio (enum MetodoPago, regla PagoAfectaCaja).
+
+D-08  EGRESOS Y GASTOS USAN LA MISMA TABLA
+  salidas_caja almacena tanto egresos como gastos, con la
+  columna tipo como discriminador. Se decidió no separar
+  en dos tablas porque la estructura de datos es idéntica
+  y la distinción es solo de negocio, no de esquema.
+
+D-09  EL COSTO DE MERMA SE CALCULA EN LA DB
+  Al insertar una merma, la DB calcula costo_perdida como
+  cantidad × costo_unitario del producto en ese momento.
+  Esto garantiza que el costo esté ligado al precio vigente
+  en el instante del registro, no a un valor que el backend
+  podría calcular con datos desactualizados por concurrencia.
+
+D-10  MÓDULO REPORTES ES READ-ONLY / CQRS LIGHT
+  El módulo reportes no tiene repositorios de escritura ni
+  entidades de dominio propias. Es un conjunto de Query
+  Objects que agregan datos de otros módulos. No escribe
+  nada en la DB.
+
+
+================================================================
+  7. RESPONSABILIDADES BACKEND vs BASE DE DATOS
+================================================================
+
+Las siguientes responsabilidades son del BACKEND (capa
+application). La base de datos no las implementa.
+
+BACKEND-01  Validación de rol
+  Antes de anular ventas o registrar mermas, el backend
+  verifica que el usuario tenga rol='admin'. Si no lo tiene
+  devuelve 403 antes de ejecutar cualquier query.
+
+BACKEND-02  Unicidad de caja abierta
+  Antes de POST /api/caja/abrir el backend consulta si
+  existe una sesión abierta. Si existe, devuelve 409.
+  No hay UNIQUE constraint en la DB para permitir el
+  historial de sesiones cerradas.
+
+BACKEND-03  Acumulación de totales del pedido
+  El backend acumula venta_total y coste_total en memoria
+  mientras el cajero agrega platos al pedido. Solo al
+  confirmar envía los totales finales a la DB. Esto evita
+  múltiples updates parciales y round-trips innecesarios.
+
+BACKEND-04  Verificación de stock del pedido completo
+  La verificación de stock no se hace plato por plato sino
+  para el pedido completo. El backend suma los insumos
+  totales de todos los platos antes de confirmar y ejecuta
+  un solo query de verificación. Esto evita condiciones de
+  carrera y mensajes de error a mitad del registro.
+
+BACKEND-05  Generación del ticket
+  El endpoint GET /api/ventas/:id/ticket devuelve JSON.
+  El backend convierte ese JSON en el formato de salida
+  (PDF, imagen, texto plano para imprimir). La DB no genera
+  documentos.
+
+BACKEND-06  Frecuencia de consulta de alertas
+  La DB no sabe cuándo consultar las alertas. El backend
+  decide la frecuencia: al cargar el dashboard, cada N
+  minutos, o después de cada venta. El frontend reacciona
+  al dato que recibe.
+
+BACKEND-07  Días de anticipación para alerta de vencimiento
+  El parámetro de cuántos días antes avisar por vencimiento
+  de gaseosas es configurable en el backend (default 7).
+  Se pasa como parámetro al query; no está hardcoded en la DB.
+
+BACKEND-08  Manejo de transacciones multi-paso
+  Los flujos de la sección 5 requieren múltiples queries
+  atómicos. El backend abre BEGIN, ejecuta los pasos en
+  orden y hace COMMIT. Si cualquier query falla hace
+  ROLLBACK. No se usan funciones PL/pgSQL para esto;
+  el control de transacciones es responsabilidad del driver.
+
+
+================================================================
+  8. GLOSARIO
+================================================================
+
+Caja / Sesión de caja
+  Período operativo entre la apertura y el cierre del día.
+  Registra el monto inicial, todos los movimientos en
+  efectivo y el cuadre al cierre.
+
+Canal
+  Origen del pedido: 'mostrador' (presencial) o 'whatsapp'
+  (pedido remoto coordinado por el local).
+
+Diferencia de caja
+  saldo_sistema - monto_real al cierre. Positiva indica
+  sobrante; negativa indica faltante.
+
+Egreso
+  Salida de dinero que puede estar asociada a una compra de
+  insumo. Reduce el saldo de caja si es en efectivo pero
+  no se deduce de la ganancia neta (ya está en el costo).
+
+Gasto
+  Salida operativa que no genera stock. Reduce el saldo
+  de caja si es en efectivo Y reduce la ganancia neta.
+
+Ganancia bruta
+  venta_total - coste_total de las ventas activas del día.
+
+Ganancia neta
+  ganancia_bruta - suma de gastos operativos del día.
+
+Insumo
+  Producto del inventario que forma parte de una receta.
+
+Kardex
+  Registro cronológico de todos los movimientos de un
+  insumo: entradas, salidas, mermas y producciones.
+  Solo lectura para el usuario final.
+
+Merma
+  Pérdida de inventario por vencimiento, deterioro o error.
+  Solo el admin puede registrarla.
+
+Plato
+  Ítem del menú que se vende. Tiene precio de venta y
+  una receta que define sus insumos.
+
+Presa
+  Octava parte de un pollo entero. Unidad de venta básica.
+
+Producción
+  Proceso de convertir pollos enteros en presas.
+
+Receta
+  Lista de insumos y cantidades que requiere un plato.
+
+Stock mínimo
+  Umbral por debajo del cual el sistema alerta que el
+  producto necesita reposición. No bloquea ventas.
+
+Venta activa
+  Venta registrada y no anulada. Es la que suma a ingresos
+  y ganancia.
+
+Venta anulada
+  Venta que fue revertida por un admin. Queda en el
+  historial pero no suma a ingresos ni ganancia. Sus
+  insumos fueron devueltos al stock.
+
+================================================================
+  FIN DEL DOCUMENTO
+================================================================

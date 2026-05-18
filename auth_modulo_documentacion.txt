@@ -1,0 +1,779 @@
+================================================================
+  MÓDULO AUTH — DOCUMENTACIÓN COMPLETA
+  Sistema de Gestión Pollería
+  Versión 1.0 — Mayo 2026
+================================================================
+
+Este documento cubre todo lo necesario para implementar el
+módulo de autenticación y autorización: estructura de carpetas,
+esquema de base de datos, endpoints, lógica del token JWT,
+middlewares y cómo se aplican a cada endpoint del sistema.
+
+Es consistente con los contratos de endpoints definidos en
+los archivos .queries.sql de cada feature.
+
+----------------------------------------------------------------
+  ÍNDICE
+----------------------------------------------------------------
+
+  1. Contexto y restricciones del sistema
+  2. Esquema de base de datos (tabla usuarios)
+  3. Estructura de carpetas (DDD + feature-by-package)
+  4. Contratos de endpoints de auth
+  5. Estructura del JWT
+  6. Middlewares
+     6.1  requireAuth   — verifica token válido
+     6.2  requireAdmin  — verifica rol='admin'
+  7. Mapa de protección de todos los endpoints
+  8. Flujos completos
+     8.1  Login
+     8.2  Solicitud autenticada
+     8.3  Solicitud de admin
+  9. Queries SQL del módulo auth
+  10. Errores estándar de auth
+  11. Decisiones de diseño
+
+
+================================================================
+  1. CONTEXTO Y RESTRICCIONES DEL SISTEMA
+================================================================
+
+El sistema tiene exactamente dos roles: admin y cajero.
+No hay registro público de usuarios. Los usuarios los crea
+el admin directamente. No hay recuperación de contraseña
+por correo porque es un sistema interno sin dependencias
+de servicios externos.
+
+Toda operación del sistema requiere autenticación. No existen
+endpoints públicos salvo el login.
+
+El rol viaja dentro del JWT. La base de datos no valida
+roles en ninguna query; esa responsabilidad es exclusiva
+de los middlewares del backend.
+
+Usuarios existentes en seed:
+  id=1  nombre='Admin'    rol='admin'
+  id=2  nombre='Cajero 1' rol='cajero'
+
+
+================================================================
+  2. ESQUEMA DE BASE DE DATOS
+================================================================
+
+La tabla usuarios ya existe en el schema del sistema.
+Se agrega la columna password_hash para soportar login.
+
+------------------------------------------------------------
+  MIGRACIÓN: agregar autenticación a tabla usuarios
+------------------------------------------------------------
+
+ALTER TABLE usuarios ADD COLUMN IF NOT EXISTS
+    password_hash VARCHAR(255);
+
+-- Índice para búsqueda por nombre (login)
+CREATE UNIQUE INDEX IF NOT EXISTS idx_usuarios_nombre
+    ON usuarios (nombre)
+    WHERE activo = TRUE;
+
+-- NOTA: nombre es el campo de login (equivale a username).
+-- No se usa email porque el sistema es interno y el dueño
+-- prefiere nombres cortos. Si se cambia a email en el futuro,
+-- agregar columna email con UNIQUE constraint.
+
+------------------------------------------------------------
+  TABLA COMPLETA DE REFERENCIA
+------------------------------------------------------------
+
+  usuarios
+  ─────────────────────────────────────────────────────────
+  id            SERIAL PRIMARY KEY
+  nombre        VARCHAR(100) NOT NULL          ← campo login
+  rol           VARCHAR(20)  NOT NULL          ← 'admin' | 'cajero'
+  password_hash VARCHAR(255)                   ← bcrypt hash
+  activo        BOOLEAN DEFAULT TRUE
+  creado_en     TIMESTAMPTZ DEFAULT NOW()
+  ─────────────────────────────────────────────────────────
+
+  Restricciones en DB:
+    - rol CHECK IN ('admin', 'cajero')
+    - UNIQUE INDEX en nombre WHERE activo = TRUE
+
+  Lo que NO hace la DB:
+    - No valida el rol en las queries de otros módulos.
+    - No expira sesiones.
+    - No registra intentos fallidos.
+  Todo eso es responsabilidad del backend.
+
+
+================================================================
+  3. ESTRUCTURA DE CARPETAS
+================================================================
+
+  src/
+  └── auth/
+      ├── domain/
+      │   ├── Usuario.ts              ← entidad de dominio
+      │   ├── Rol.ts                  ← enum: 'admin' | 'cajero'
+      │   └── UsuarioRepository.ts    ← interfaz del repositorio
+      │
+      ├── application/
+      │   ├── LoginUseCase.ts         ← lógica de login
+      │   ├── CrearUsuarioUseCase.ts  ← solo admin puede crear
+      │   └── TokenService.ts         ← firmar y verificar JWT
+      │
+      ├── infrastructure/
+      │   ├── UsuarioRepositoryPg.ts  ← implementación PostgreSQL
+      │   └── auth.queries.sql        ← queries SQL del módulo
+      │
+      ├── presentation/
+      │   └── AuthController.ts       ← maneja POST /api/auth/login
+      │                                  y POST /api/auth/usuarios
+      │
+      └── middleware/
+          ├── requireAuth.ts          ← verifica JWT válido
+          └── requireAdmin.ts         ← verifica rol='admin'
+
+  NOTA SOBRE UBICACIÓN DE MIDDLEWARES
+  Los middlewares viven dentro del módulo auth porque son
+  lógica de autenticación/autorización. Se importan desde
+  cada router de los otros módulos. No se colocan en una
+  carpeta global /middleware para mantener la cohesión del
+  feature. Si el proyecto crece y se necesita un lugar
+  compartido, se puede mover a src/shared/middleware/ sin
+  cambiar la lógica.
+
+
+================================================================
+  4. CONTRATOS DE ENDPOINTS DE AUTH
+================================================================
+
+┌─────────────────────────────────────────────────────────────┐
+│ POST /api/auth/login                                        │
+│ Autenticar usuario y obtener token JWT                      │
+├─────────────────────────────────────────────────────────────┤
+│ AUTH    : ninguna (único endpoint público del sistema)      │
+│ BODY:                                                       │
+│   { nombre: string,                                         │
+│     password: string }                                      │
+│                                                             │
+│ RESPONSE 200:                                               │
+│   { token: string,          ← JWT firmado                  │
+│     usuario: {                                              │
+│       id: number,                                           │
+│       nombre: string,                                       │
+│       rol: 'admin' | 'cajero' } }                           │
+│                                                             │
+│ ERRORES:                                                    │
+│   400 · nombre o password faltante                         │
+│   401 · credenciales incorrectas                           │
+│   403 · usuario inactivo (activo=false)                    │
+│                                                             │
+│ NOTA: el mensaje de error de 401 es siempre genérico       │
+│ ("Credenciales incorrectas") sin indicar si el nombre       │
+│ existe o no. Esto previene enumeración de usuarios.         │
+└─────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────┐
+│ POST /api/auth/usuarios                                     │
+│ Crear nuevo usuario (solo admin)                            │
+├─────────────────────────────────────────────────────────────┤
+│ AUTH    : requireAuth + requireAdmin                        │
+│ BODY:                                                       │
+│   { nombre: string,                                         │
+│     password: string,                                       │
+│     rol: 'admin' | 'cajero' }                               │
+│                                                             │
+│ RESPONSE 201:                                               │
+│   { id: number,                                             │
+│     nombre: string,                                         │
+│     rol: string,                                            │
+│     activo: true }                                          │
+│                                                             │
+│ ERRORES:                                                    │
+│   400 · campos requeridos faltantes                        │
+│   401 · token inválido o ausente                           │
+│   403 · usuario no es admin                                │
+│   409 · ya existe un usuario con ese nombre                │
+│   422 · rol inválido / password muy corto (mín. 6 chars)  │
+└─────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────┐
+│ GET /api/auth/usuarios                                      │
+│ Listar usuarios del sistema (solo admin)                    │
+├─────────────────────────────────────────────────────────────┤
+│ AUTH    : requireAuth + requireAdmin                        │
+│ PARAMS  : ninguno                                           │
+│                                                             │
+│ RESPONSE 200:                                               │
+│   { usuarios: [                                             │
+│     { id: number, nombre: string,                           │
+│       rol: string, activo: boolean,                         │
+│       creado_en: string }] }                                │
+│                                                             │
+│ NOTA: nunca devuelve password_hash.                        │
+└─────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────┐
+│ PATCH /api/auth/usuarios/:id/desactivar                     │
+│ Desactivar usuario (solo admin)                             │
+├─────────────────────────────────────────────────────────────┤
+│ AUTH    : requireAuth + requireAdmin                        │
+│ PARAMS  : id (number)                                       │
+│ BODY    : {} (vacío)                                        │
+│                                                             │
+│ RESPONSE 200:                                               │
+│   { id: number, activo: false }                             │
+│                                                             │
+│ ERRORES:                                                    │
+│   403 · no es admin / no puede desactivarse a sí mismo     │
+│   404 · usuario no existe                                   │
+│                                                             │
+│ NOTA: no se borra el usuario, se desactiva. Los registros  │
+│ históricos (ventas, mermas) mantienen la referencia.        │
+│ No hay endpoint de reactivación por ahora; se hace          │
+│ directamente en DB si se necesita.                          │
+└─────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────┐
+│ POST /api/auth/usuarios/:id/cambiar-password                │
+│ Cambiar contraseña (admin cambia la de cualquiera,          │
+│ cajero solo la propia)                                      │
+├─────────────────────────────────────────────────────────────┤
+│ AUTH    : requireAuth                                       │
+│ PARAMS  : id (number)                                       │
+│ BODY:                                                       │
+│   { password_nuevo: string }                                │
+│                                                             │
+│ RESPONSE 200:                                               │
+│   { mensaje: 'Contraseña actualizada' }                     │
+│                                                             │
+│ ERRORES:                                                    │
+│   403 · cajero intentando cambiar la de otro usuario       │
+│   404 · usuario no existe                                   │
+│   422 · password_nuevo muy corto (mín. 6 chars)            │
+│                                                             │
+│ REGLA: si req.usuario.rol === 'cajero' y                   │
+│        req.usuario.id !== params.id → 403.                  │
+│        Si rol === 'admin' → puede cambiar cualquiera.       │
+└─────────────────────────────────────────────────────────────┘
+
+
+================================================================
+  5. ESTRUCTURA DEL JWT
+================================================================
+
+ALGORITMO: HS256
+LIBRERÍA RECOMENDADA: jsonwebtoken (Node) / PyJWT (Python)
+EXPIRACIÓN: 12 horas
+  Justificación: el turno de trabajo es de ~8-10 horas.
+  Con 12h el token cubre el turno completo sin que el
+  cajero tenga que volver a loguearse a mitad de servicio.
+
+HEADER (estándar)
+  { "alg": "HS256", "typ": "JWT" }
+
+PAYLOAD
+  {
+    "sub":    1,               ← usuario_id (número)
+    "nombre": "Admin",         ← nombre del usuario
+    "rol":    "admin",         ← 'admin' | 'cajero'
+    "iat":    1716000000,      ← issued at (timestamp Unix)
+    "exp":    1716043200       ← expira en iat + 43200 seg (12h)
+  }
+
+SECRET
+  Variable de entorno: AUTH_JWT_SECRET
+  Mínimo 32 caracteres aleatorios.
+  No se hardcodea en ningún archivo del repositorio.
+  En desarrollo usar un .env local; en producción usar
+  variables de entorno del servidor o un secrets manager.
+
+LO QUE NO VA EN EL TOKEN
+  - password_hash (nunca)
+  - datos de la sesión de caja (cambia durante el día)
+  - permisos granulares (el sistema solo tiene dos roles)
+
+REFRESCO DE TOKEN
+  No se implementa refresh token en esta versión. La
+  simplicidad del sistema no lo justifica. Si el token
+  expira, el usuario vuelve a hacer login.
+  En una futura versión se puede agregar un endpoint
+  POST /api/auth/refresh con un refresh token de 7 días.
+
+REVOCACIÓN
+  No se implementa lista negra de tokens en esta versión.
+  Si se necesita invalidar una sesión (ej: desactivar un
+  usuario), el usuario activo con el token viejo podrá
+  operar hasta que expire (máximo 12 horas). Para el
+  tamaño del sistema esto es aceptable.
+  Si se requiere revocación inmediata en el futuro,
+  agregar una tabla token_blacklist con el jti del JWT.
+
+
+================================================================
+  6. MIDDLEWARES
+================================================================
+
+------------------------------------------------------------
+  6.1  requireAuth
+------------------------------------------------------------
+
+PROPÓSITO
+  Verificar que la request lleva un token JWT válido y no
+  expirado. Si pasa, adjunta el payload del token al objeto
+  request para que los handlers lo usen sin volver a leer
+  la DB.
+
+UBICACIÓN
+  src/auth/middleware/requireAuth.ts
+
+ENTRADA ESPERADA
+  Header HTTP:
+    Authorization: Bearer <token>
+
+LÓGICA (pseudocódigo)
+  ┌─────────────────────────────────────────────────────────┐
+  │ function requireAuth(req, res, next):                   │
+  │                                                         │
+  │   header = req.headers['authorization']                 │
+  │   if not header or not header.startsWith('Bearer '):    │
+  │     return res.status(401).json({                       │
+  │       error: 'Token requerido'                          │
+  │     })                                                  │
+  │                                                         │
+  │   token = header.split(' ')[1]                          │
+  │                                                         │
+  │   try:                                                  │
+  │     payload = jwt.verify(token, AUTH_JWT_SECRET)        │
+  │     req.usuario = {                                     │
+  │       id:     payload.sub,                              │
+  │       nombre: payload.nombre,                           │
+  │       rol:    payload.rol                               │
+  │     }                                                   │
+  │     next()                                              │
+  │                                                         │
+  │   catch TokenExpiredError:                              │
+  │     return res.status(401).json({                       │
+  │       error: 'Token expirado'                           │
+  │     })                                                  │
+  │                                                         │
+  │   catch JsonWebTokenError:                              │
+  │     return res.status(401).json({                       │
+  │       error: 'Token inválido'                           │
+  │     })                                                  │
+  └─────────────────────────────────────────────────────────┘
+
+GARANTÍA POST-MIDDLEWARE
+  Si la request llega al handler, req.usuario siempre existe
+  y tiene id, nombre y rol válidos. El handler nunca necesita
+  verificar si req.usuario existe.
+
+NO HACE
+  - No consulta la base de datos.
+  - No verifica si el usuario sigue activo en DB.
+    (Si un usuario es desactivado, su token sigue siendo
+    técnicamente válido hasta expirar. Ver sección 5
+    sobre revocación.)
+  - No verifica el rol (eso lo hace requireAdmin).
+
+------------------------------------------------------------
+  6.2  requireAdmin
+------------------------------------------------------------
+
+PROPÓSITO
+  Verificar que el usuario autenticado tiene rol='admin'.
+  Siempre se usa DESPUÉS de requireAuth, nunca solo.
+
+UBICACIÓN
+  src/auth/middleware/requireAdmin.ts
+
+PRECONDICIÓN
+  req.usuario debe existir (requireAuth ya corrió).
+
+LÓGICA (pseudocódigo)
+  ┌─────────────────────────────────────────────────────────┐
+  │ function requireAdmin(req, res, next):                  │
+  │                                                         │
+  │   if req.usuario.rol !== 'admin':                       │
+  │     return res.status(403).json({                       │
+  │       error: 'Acceso restringido a administradores'     │
+  │     })                                                  │
+  │                                                         │
+  │   next()                                                │
+  └─────────────────────────────────────────────────────────┘
+
+NO HACE
+  - No verifica el token (ya lo hizo requireAuth).
+  - No consulta la DB.
+  - No tiene lógica adicional.
+
+USO CORRECTO
+  Siempre en cadena con requireAuth:
+    [requireAuth, requireAdmin, handler]
+
+  NUNCA solo:
+    [requireAdmin, handler]   ← INCORRECTO: req.usuario
+                                  no existe todavía
+
+EXTENSIÓN FUTURA
+  Si se agregan más roles (ej: 'supervisor'), se puede
+  crear un middleware genérico requireRol(rol) que recibe
+  el rol como parámetro en lugar de tener un middleware
+  por cada rol. Para este sistema con solo dos roles,
+  un middleware fijo es suficiente y más legible.
+
+
+================================================================
+  7. MAPA DE PROTECCIÓN DE TODOS LOS ENDPOINTS
+================================================================
+
+Leyenda:
+  [A]   = requireAuth (cualquier rol autenticado)
+  [A+R] = requireAuth + requireAdmin (solo admin)
+  [PUB] = público (solo el login)
+
+------------------------------------------------------------
+  AUTH
+------------------------------------------------------------
+  [PUB]  POST   /api/auth/login
+  [A+R]  POST   /api/auth/usuarios
+  [A+R]  GET    /api/auth/usuarios
+  [A+R]  PATCH  /api/auth/usuarios/:id/desactivar
+  [A]    POST   /api/auth/usuarios/:id/cambiar-password
+         (lógica extra: cajero solo puede cambiarse la propia)
+
+------------------------------------------------------------
+  VENTAS
+------------------------------------------------------------
+  [A]    GET    /api/caja/estado
+  [A]    GET    /api/platos
+  [A]    POST   /api/ventas
+  [A]    GET    /api/ventas/:id/ticket
+  [A+R]  POST   /api/ventas/:id/anular
+  [A]    GET    /api/ventas
+
+------------------------------------------------------------
+  INVENTARIO
+------------------------------------------------------------
+  [A]    GET    /api/productos
+  [A+R]  POST   /api/productos
+  [A+R]  PATCH  /api/productos/:id
+  [A]    POST   /api/inventario/conversion
+  [A]    POST   /api/inventario/compras
+  [A+R]  POST   /api/inventario/mermas
+  [A]    GET    /api/productos/:id/kardex
+  [A]    GET    /api/inventario/alertas
+
+------------------------------------------------------------
+  CAJA
+------------------------------------------------------------
+  [A]    POST   /api/caja/abrir
+  [A]    GET    /api/caja/saldo
+  [A]    POST   /api/caja/cerrar
+  [A]    GET    /api/caja/resumen/:sesion_id
+  [A+R]  GET    /api/caja/historial
+
+------------------------------------------------------------
+  PAGOS
+------------------------------------------------------------
+  [A]    GET    /api/pagos/resumen
+
+------------------------------------------------------------
+  GASTOS
+------------------------------------------------------------
+  [A]    POST   /api/egresos
+  [A]    POST   /api/gastos
+  [A]    GET    /api/gastos/resumen
+  [A]    GET    /api/gastos/ganancia
+
+------------------------------------------------------------
+  REPORTES
+------------------------------------------------------------
+  [A]    GET    /api/reportes/dia
+  [A]    GET    /api/reportes/productos-vendidos
+  [A+R]  GET    /api/reportes/mermas
+  [A]    GET    /api/dashboard
+
+------------------------------------------------------------
+  RESUMEN DE CONTEO
+------------------------------------------------------------
+  Total endpoints          : 28
+  Públicos [PUB]           :  1   (solo /api/auth/login)
+  Autenticados [A]         : 20
+  Solo admin [A+R]         :  7
+  Auth con lógica extra    :  1   (cambiar-password)
+
+  Endpoints [A+R] completo:
+    POST   /api/auth/usuarios
+    GET    /api/auth/usuarios
+    PATCH  /api/auth/usuarios/:id/desactivar
+    POST   /api/ventas/:id/anular
+    POST   /api/productos
+    PATCH  /api/productos/:id
+    POST   /api/inventario/mermas
+    GET    /api/caja/historial
+    GET    /api/reportes/mermas
+
+
+================================================================
+  8. FLUJOS COMPLETOS
+================================================================
+
+------------------------------------------------------------
+  8.1  FLUJO DE LOGIN
+------------------------------------------------------------
+
+  Cliente                   Backend                    DB
+    │                          │                        │
+    │  POST /api/auth/login     │                        │
+    │  { nombre, password }     │                        │
+    ├─────────────────────────>│                        │
+    │                          │  SELECT usuario        │
+    │                          │  WHERE nombre=$1       │
+    │                          │  AND activo=TRUE       │
+    │                          ├──────────────────────> │
+    │                          │  { id, rol,            │
+    │                          │    password_hash }     │
+    │                          │<──────────────────────┤
+    │                          │                        │
+    │                          │  bcrypt.compare(       │
+    │                          │    password,           │
+    │                          │    password_hash)      │
+    │                          │  → true / false        │
+    │                          │                        │
+    │                          │  si false → 401        │
+    │                          │                        │
+    │                          │  jwt.sign({            │
+    │                          │    sub, nombre, rol,   │
+    │                          │    exp: now+12h })     │
+    │                          │  → token               │
+    │                          │                        │
+    │  200 { token, usuario }  │                        │
+    │<─────────────────────────┤                        │
+
+------------------------------------------------------------
+  8.2  FLUJO DE SOLICITUD AUTENTICADA
+------------------------------------------------------------
+
+  Cliente                   requireAuth              Handler
+    │                          │                        │
+    │  GET /api/ventas          │                        │
+    │  Authorization: Bearer .. │                        │
+    ├─────────────────────────>│                        │
+    │                          │  jwt.verify(token)     │
+    │                          │  → payload válido      │
+    │                          │                        │
+    │                          │  req.usuario = {       │
+    │                          │    id, nombre, rol }   │
+    │                          │                        │
+    │                          │  next()                │
+    │                          ├──────────────────────> │
+    │                          │                        │  ejecuta
+    │                          │                        │  query con
+    │                          │                        │  req.usuario.id
+    │  200 { ventas: [...] }   │                        │
+    │<──────────────────────────────────────────────────┤
+
+  Si el token falta o es inválido:
+    requireAuth devuelve 401 directamente.
+    El handler nunca se ejecuta.
+
+------------------------------------------------------------
+  8.3  FLUJO DE SOLICITUD ADMIN
+------------------------------------------------------------
+
+  Cliente           requireAuth      requireAdmin       Handler
+    │                    │                │                │
+    │  POST /anular       │                │                │
+    │  Bearer token       │                │                │
+    ├───────────────────>│                │                │
+    │                    │  verify OK     │                │
+    │                    │  rol='cajero'  │                │
+    │                    │  next()        │                │
+    │                    ├──────────────>│                │
+    │                    │               │  rol !== admin  │
+    │                    │               │  → 403          │
+    │  403               │               │                │
+    │<──────────────────────────────────┤                │
+    │                                                     │
+    │  (si rol='admin'):                                  │
+    │                    │  verify OK     │                │
+    │                    │  rol='admin'   │                │
+    │                    │  next()        │                │
+    │                    ├──────────────>│                │
+    │                    │               │  rol === admin  │
+    │                    │               │  next()         │
+    │                    │               ├──────────────> │
+    │                    │               │                │  ejecuta
+    │  200               │               │                │  anulación
+    │<──────────────────────────────────────────────────┤
+
+
+================================================================
+  9. QUERIES SQL DEL MÓDULO AUTH
+================================================================
+
+-- ────────────────────────────────────────────────────────────
+-- AUTH-Q1 · Buscar usuario por nombre para login
+-- Solo usuarios activos. Devuelve hash para comparar en backend.
+-- $1 = nombre
+-- ────────────────────────────────────────────────────────────
+SELECT id, nombre, rol, password_hash
+FROM usuarios
+WHERE nombre = $1
+  AND activo = TRUE;
+
+-- ────────────────────────────────────────────────────────────
+-- AUTH-Q2 · Crear usuario
+-- El backend hace bcrypt.hash(password) antes de llamar esto.
+-- $1=nombre, $2=password_hash, $3=rol
+-- ────────────────────────────────────────────────────────────
+INSERT INTO usuarios (nombre, password_hash, rol)
+VALUES ($1, $2, $3)
+RETURNING id, nombre, rol, activo, creado_en;
+
+-- ────────────────────────────────────────────────────────────
+-- AUTH-Q3 · Listar todos los usuarios
+-- Nunca devuelve password_hash.
+-- ────────────────────────────────────────────────────────────
+SELECT id, nombre, rol, activo, creado_en
+FROM usuarios
+ORDER BY rol, nombre;
+
+-- ────────────────────────────────────────────────────────────
+-- AUTH-Q4 · Desactivar usuario
+-- $1=id del usuario a desactivar, $2=id del admin que lo hace
+-- El backend verifica que $1 != $2 antes de ejecutar.
+-- ────────────────────────────────────────────────────────────
+UPDATE usuarios
+SET activo = FALSE
+WHERE id = $1
+  AND id != $2
+RETURNING id, activo;
+
+-- ────────────────────────────────────────────────────────────
+-- AUTH-Q5 · Cambiar contraseña
+-- El backend hace bcrypt.hash(password_nuevo) antes de llamar.
+-- $1=nuevo_hash, $2=id del usuario
+-- ────────────────────────────────────────────────────────────
+UPDATE usuarios
+SET password_hash = $1
+WHERE id = $2
+  AND activo = TRUE
+RETURNING id;
+
+-- ────────────────────────────────────────────────────────────
+-- AUTH-Q6 · Verificar existencia de usuario por id
+-- Usado por requireAdmin para casos donde se pasa id en params.
+-- También útil para validar referencias antes de operar.
+-- $1 = usuario_id
+-- ────────────────────────────────────────────────────────────
+SELECT id, nombre, rol, activo
+FROM usuarios
+WHERE id = $1;
+
+
+================================================================
+  10. ERRORES ESTÁNDAR DE AUTH
+================================================================
+
+Todos los errores de auth siguen este formato JSON:
+
+  { "error": "Mensaje legible para el frontend" }
+
+  401 Token requerido
+      No se envió el header Authorization o no tiene
+      el formato 'Bearer <token>'.
+
+  401 Token expirado
+      El token es válido pero ya pasó su fecha de expiración.
+      El cliente debe redirigir al login.
+
+  401 Token inválido
+      El token está malformado, fue alterado o fue firmado
+      con un secret diferente.
+
+  401 Credenciales incorrectas
+      El nombre no existe o la contraseña no coincide.
+      El mensaje es intencionalmente genérico.
+
+  403 Acceso restringido a administradores
+      El usuario está autenticado pero su rol es 'cajero'
+      y el endpoint requiere 'admin'.
+
+  403 No puede desactivarse a sí mismo
+      El admin intentó desactivar su propio usuario.
+
+  403 No autorizado para cambiar esta contraseña
+      Un cajero intentó cambiar la contraseña de otro usuario.
+
+  409 Ya existe un usuario con ese nombre
+      Violación de unicidad en tabla usuarios.
+
+  422 Contraseña demasiado corta
+      La contraseña no cumple el mínimo de 6 caracteres.
+
+  422 Rol inválido
+      El rol enviado no es 'admin' ni 'cajero'.
+
+
+================================================================
+  11. DECISIONES DE DISEÑO
+================================================================
+
+AUTH-D1  NOMBRE COMO CAMPO DE LOGIN, NO EMAIL
+  El sistema es interno. Los usuarios no tienen email
+  corporativo. Usar nombre corto (ej: 'Admin', 'Cajero 1')
+  es más práctico para el contexto de uso. Si en el futuro
+  se quiere email, agregar columna sin romper lo existente.
+
+AUTH-D2  BCRYPT PARA HASHING, COSTO 10
+  bcrypt con cost factor 10 es el estándar para contraseñas.
+  El hashing ocurre en el backend antes de llegar a la DB.
+  La DB nunca ve la contraseña en claro.
+
+AUTH-D3  JWT SIN REFRESH TOKEN POR AHORA
+  Con un turno de 12 horas y un equipo de dos personas
+  la complejidad del refresh token no se justifica.
+  Si se agrega en el futuro, el refresh token va en una
+  tabla de la DB (no en cookie ni en el mismo JWT).
+
+AUTH-D4  SIN BLACKLIST DE TOKENS
+  Revocar tokens en tiempo real requiere una tabla blacklist
+  consultada en cada request, lo que agrega latencia a
+  todas las llamadas autenticadas. Para el tamaño del
+  sistema, tolerar hasta 12h de validez residual después
+  de desactivar un usuario es aceptable.
+
+AUTH-D5  REQ.USUARIO COMO CONTRATO DEL MIDDLEWARE
+  Después de requireAuth, req.usuario siempre tiene
+  { id, nombre, rol }. Los handlers confían en esto sin
+  verificar. Si requireAuth falla, el handler nunca llega.
+  Esto elimina código defensivo innecesario en cada handler.
+
+AUTH-D6  DESACTIVAR, NO BORRAR
+  Los usuarios no se eliminan. Desactivar (activo=FALSE)
+  preserva la integridad referencial: ventas, mermas y
+  operaciones de caja guardan usuario_id. Si se borrara
+  el usuario, esas referencias quedarían huérfanas.
+
+AUTH-D7  EL ADMIN NO PUEDE DESACTIVARSE A SÍ MISMO
+  Regla de seguridad básica: siempre debe existir al menos
+  un admin activo. Se implementa en dos lugares:
+    1. La query AUTH-Q4 tiene AND id != $2 (el id del admin
+       que hace la operación) como capa de defensa en DB.
+    2. El handler verifica la misma condición antes del query
+       y devuelve 403 con mensaje descriptivo.
+  La doble verificación evita que un bug en el handler
+  llegue a ejecutar el query incorrectamente.
+
+AUTH-D8  PASSWORD_HASH NUNCA EN RESPONSES
+  Ningún endpoint devuelve el campo password_hash, ni
+  siquiera en errores o en logs de desarrollo. Las queries
+  AUTH-Q3 (listar) y AUTH-Q6 (verificar) no lo incluyen
+  en el SELECT. Solo AUTH-Q1 (login) lo lee porque es
+  el único momento en que se necesita para comparar.
+
+================================================================
+  FIN DEL DOCUMENTO
+================================================================

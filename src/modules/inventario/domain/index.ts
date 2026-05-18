@@ -1,0 +1,1 @@
+// Inventario module - Domain layer
